@@ -19,10 +19,24 @@ PLACEHOLDER_URL = "検品対象ページの URL を記載"
 FEATURE_VALIDATION_COLUMNS = {1, 3, 7, 8}
 SKILL_DIR = Path(__file__).resolve().parent.parent
 BUNDLED_TEMPLATE = SKILL_DIR / "機能名.jstest.xlsx"
+NETWORKS = {"× 通信なし", "○ 通信あり"}
+SMARTPHONES = {"RWD対応", "○ 対応あり", "× 対応なし"}
+ACTIONS = {
+    "5秒以上継続するアニメーション",
+    "一定間隔で繰り返し実行",
+    "シングルポイントジェスチャー（軌跡ベースではない）",
+    "上記以外のポインタ操作",
+    "文字キーショートカットキー",
+    "文字キー以外のキーボード操作",
+    "ダウンイベント",
+    "デバイスの動き",
+    "その他",
+}
 
 
 def main() -> None:
     spec = load_spec()
+    validate_spec(spec)
     template = Path(spec["template"]) if spec.get("template") else BUNDLED_TEMPLATE
     output = Path(spec["output"]) if spec.get("output") else default_output(spec)
     if output.resolve() != template.resolve():
@@ -52,6 +66,28 @@ def main() -> None:
         wb.remove(blank)
     wb.save(output)
     print(output)
+
+
+def validate_spec(spec: dict) -> None:
+    for index, sheet in enumerate(spec.get("sheets", [])):
+        require_choice(sheet, "network", NETWORKS, index)
+        require_choice(sheet, "smartphone", SMARTPHONES, index)
+        for item in sheet.get("items", []):
+            if item.get("c"):
+                raise SystemExit(f"sheet {index} item {item.get('no')} c must stay empty")
+        if "features" not in sheet:
+            continue
+        for feature in sheet["features"]:
+            action = feature.get("c")
+            if action not in ACTIONS:
+                raise SystemExit(f"sheet {index} unknown action: {action}")
+
+
+def require_choice(sheet: dict, key: str, allowed: set[str], index: int) -> None:
+    if key not in sheet:
+        return
+    if sheet[key] not in allowed:
+        raise SystemExit(f"sheet {index} unknown {key}: {sheet[key]}")
 
 
 def load_spec() -> dict:
