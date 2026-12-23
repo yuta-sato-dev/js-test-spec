@@ -2,18 +2,22 @@
 
 import json
 import math
-import shutil
+import re
 import sys
 import unicodedata
+import zipfile
 from copy import copy
 from pathlib import Path
+from xml.etree import ElementTree
 
 from openpyxl.cell.cell import MergedCell
+from openpyxl.formatting.formatting import ConditionalFormattingList
+from openpyxl.styles.cell_style import StyleArray
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.worksheet import Worksheet
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 
 PLACEHOLDER_URL = "検品対象ページの URL を記載"
 FEATURE_VALIDATION_COLUMNS = {1, 3, 7, 8}
@@ -32,55 +36,137 @@ ACTIONS = {
     "デバイスの動き",
     "その他",
 }
+SPEC_KEYS = {"template", "output", "sheets"}
+REQUIRED_KEYS = ("sheet_name", "url", "name", "summary", "dependency", "dependency_change", "network", "smartphone")
+SHEET_KEYS = {*REQUIRED_KEYS, "new", "notice", "items", "features"}
+FEATURE_KEYS = {"b", "c", "d", "e", "f"}
+ITEM_KEYS = {*FEATURE_KEYS, "no", "section"}
+CHECK_COLUMNS = (7, 8)
+SHAPE_TAGS = {"sp", "cxnSp", "grpSp"}
 
 
 def main() -> None:
     spec = load_spec()
-    validate_spec(spec)
     template = Path(spec["template"]) if spec.get("template") else BUNDLED_TEMPLATE
+    editing = template.resolve() != BUNDLED_TEMPLATE.resolve()
+    validate_spec(spec, editing)
+    if editing:
+        import PIL  # noqa: F401  openpyxl silently drops pasted captures without Pillow
+
+        reject_drawn_shapes(template)
     output = Path(spec["output"]) if spec.get("output") else default_output(spec)
     if output.resolve() != template.resolve():
         output = next_available(output)
     if output.resolve() == BUNDLED_TEMPLATE.resolve() or SKILL_DIR in output.resolve().parents:
         raise SystemExit("bundled template must not be overwritten")
-    if output.resolve() != template.resolve():
-        output.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(template, output)
-    wb = load_workbook(output)
-    blank = None
-    validations = snapshot_validations(wb.active)
-    if len(spec["sheets"]) > 1:
-        blank = wb.copy_worksheet(wb.active)
-        blank.title = "_blank"
+    wb = load_workbook(template)
+    filled = []
     for index, sheet_spec in enumerate(spec["sheets"]):
-        title = sheet_spec.get("sheet_name")
-        if title and title in wb.sheetnames:
-            ws = wb[title]
-        elif index == 0:
-            ws = wb.worksheets[0]
-        else:
-            ws = wb.copy_worksheet(blank)
-            replace_validations(ws, validations)
+        ws = target_sheet(wb, sheet_spec, index, editing)
+        if ws in filled:
+            raise SystemExit(f"duplicate sheet_name: {ws.title}")
         fill_sheet(ws, sheet_spec)
-    if blank is not None:
-        wb.remove(blank)
+        filled.append(ws)
+    output.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output)
     print(output)
 
 
-def validate_spec(spec: dict) -> None:
-    for index, sheet in enumerate(spec.get("sheets", [])):
+def target_sheet(wb: Workbook, spec: dict, index: int, editing: bool) -> Worksheet:
+    name = (spec.get("sheet_name") or "")[:31]
+    if index == 0 and not editing:
+        return wb.worksheets[0]
+    if editing and not spec.get("new"):
+        if index == 0 and not name:
+            return wb.worksheets[0]
+        if name not in wb.sheetnames:
+            raise SystemExit(f"sheet not found: {name} (existing: {wb.sheetnames})")
+        return wb[name]
+    if not name:
+        raise SystemExit(f"sheet {index} needs sheet_name")
+    if name.casefold() in {title.casefold() for title in wb.sheetnames}:
+        raise SystemExit(f"sheet already exists: {name}")
+    return add_template_sheet(wb)
+
+
+def add_template_sheet(wb: Workbook) -> Worksheet:
+    """Copy from the bundled file; wb.copy_worksheet would carry over filled text."""
+    source = load_workbook(BUNDLED_TEMPLATE).worksheets[0]
+    ws = wb.create_sheet()
+    for row in source.iter_rows():
+        for cell in row:
+            target = ws.cell(cell.row, cell.column)
+            if not isinstance(cell, MergedCell):
+                target.value = cell.value
+            copy_style(cell, target)
+    for name in ("row_dimensions", "column_dimensions"):
+        dimensions = getattr(ws, name)
+        for key, dimension in getattr(source, name).items():
+            target = copy(dimension)
+            target.parent = ws
+            target._style = StyleArray()
+            copy_style(dimension, target)
+            dimensions[key] = target
+    for name in ("sheet_format", "sheet_properties", "merged_cells", "page_margins", "page_setup", "print_options"):
+        setattr(ws, name, copy(getattr(source, name)))
+    for validation in source.data_validations.dataValidation:
+        ws.data_validations.append(clone_validation(validation))
+    ws.conditional_formatting = source.conditional_formatting
+    ws.print_area = source.print_area
+    ws.views = source.views
+    ws.sheet_view.tabSelected = False
+    return ws
+
+
+def validate_spec(spec: dict, editing: bool) -> None:
+    reject_unknown_keys(spec, SPEC_KEYS, "spec")
+    if not spec.get("sheets"):
+        raise SystemExit("sheets must contain at least one sheet")
+    for index, sheet in enumerate(spec["sheets"]):
+        reject_unknown_keys(sheet, SHEET_KEYS, f"sheet {index}")
+        if not editing or sheet.get("new"):
+            require_values(sheet, REQUIRED_KEYS, f"sheet {index}")
+            require_values(sheet, ("features",), f"sheet {index}")
+            if not any(item.get("no") == "1-1" and item.get("e") for item in sheet.get("items", [])):
+                raise SystemExit(f"sheet {index} needs item 1-1 with e")
         require_choice(sheet, "network", NETWORKS, index)
         require_choice(sheet, "smartphone", SMARTPHONES, index)
         for item in sheet.get("items", []):
+            reject_unknown_keys(item, ITEM_KEYS, f"sheet {index} item")
+            require_values(item, ("no",), f"sheet {index} item")
             if item.get("c"):
                 raise SystemExit(f"sheet {index} item {item.get('no')} c must stay empty")
         if "features" not in sheet:
             continue
         for feature in sheet["features"]:
-            action = feature.get("c")
+            reject_unknown_keys(feature, FEATURE_KEYS, f"sheet {index} feature")
+            require_values(feature, ("b", "c", "d", "e"), f"sheet {index} feature")
+            action = feature["c"]
             if action not in ACTIONS:
                 raise SystemExit(f"sheet {index} unknown action: {action}")
+
+
+def reject_drawn_shapes(path: Path) -> None:
+    """openpyxl keeps pictures but loses frames, arrows and text boxes on save."""
+    with zipfile.ZipFile(path) as archive:
+        for name in archive.namelist():
+            if not re.fullmatch(r"xl/drawings/[^/]+\.xml", name):
+                continue
+            for element in ElementTree.fromstring(archive.read(name)).iter():
+                if element.tag.rpartition("}")[2] in SHAPE_TAGS:
+                    raise SystemExit(f"{path.name} has drawn shapes that would be lost; edit it in Excel")
+
+
+def reject_unknown_keys(values: dict, allowed: set[str], where: str) -> None:
+    unknown = values.keys() - allowed
+    if unknown:
+        raise SystemExit(f"{where} unknown keys: {sorted(unknown)}")
+
+
+def require_values(values: dict, keys: tuple[str, ...], where: str) -> None:
+    missing = [key for key in keys if not values.get(key)]
+    if missing:
+        raise SystemExit(f"{where} missing: {missing}")
 
 
 def require_choice(sheet: dict, key: str, allowed: set[str], index: int) -> None:
@@ -91,9 +177,7 @@ def require_choice(sheet: dict, key: str, allowed: set[str], index: int) -> None
 
 
 def load_spec() -> dict:
-    if len(sys.argv) > 1 and sys.argv[1].strip():
-        return json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    raw = sys.stdin.read()
+    raw = sys.stdin.buffer.read()
     if not raw.strip():
         raise SystemExit("JSON がありません")
     return json.loads(raw)
@@ -122,7 +206,7 @@ def next_available(path: Path) -> Path:
 
 
 def default_output(spec: dict) -> Path:
-    name = spec["sheets"][0].get("name") or "機能名"
+    name = re.sub(r'[\\/:*?"<>|\r\n\t]', "・", spec["sheets"][0].get("name") or "機能名")
     return project_root() / f"{name}.jstest.xlsx"
 
 
@@ -133,8 +217,7 @@ def fill_sheet(ws: Worksheet, spec: dict) -> None:
     written: set[int] = set()
     write(ws, rows["url"], 1, spec.get("url"), written)
     clear_placeholder_url(ws, rows["url"] + 1)
-    if spec.get("notice"):
-        write(ws, rows["basic"] - 1, 1, spec["notice"], written)
+    write(ws, rows["basic"] - 1, 1, spec.get("notice"), written)
     write(ws, rows["name"], 2, spec.get("name"), written)
     write(ws, rows["summary"], 2, spec.get("summary"), written)
     write(ws, rows["dependency"], 2, spec.get("dependency"), written)
@@ -145,9 +228,13 @@ def fill_sheet(ws: Worksheet, spec: dict) -> None:
         row = find_item_row(ws, rows["basic"], rows["feature_title"], item)
         if row is None:
             raise SystemExit(f"item not found: {item}")
+        before = row_content(ws, row)
         for key, column in (("b", 2), ("c", 3), ("d", 4), ("e", 5), ("f", 6)):
             if key in item:
                 write(ws, row, column, item[key], written)
+        if row_content(ws, row) != before:
+            for column in CHECK_COLUMNS:
+                ws.cell(row, column).value = None
     if "features" in spec:
         resize_features(ws, spec["features"])
         start, capture = feature_bounds(ws)
@@ -270,6 +357,11 @@ def write(ws: Worksheet, row: int, column: int, value, written: set[int] | None 
         written.add(row)
 
 
+def row_content(ws: Worksheet, row: int) -> tuple:
+    """What a tester's check covers: name, action, steps and expected result, not the remarks."""
+    return tuple(ws.cell(row, column).value or "" for column in range(2, 6))
+
+
 def fit_row_height(ws: Worksheet, row: int) -> None:
     line_count = 1
     font_size = 8.0
@@ -321,6 +413,9 @@ def resize_features(ws: Worksheet, features: list) -> None:
     start, capture = feature_bounds(ws)
     current = capture - start
     delta = len(features) - current
+    checks: dict[tuple, list] = {}
+    for row in range(start, capture):
+        checks.setdefault(row_content(ws, row), []).append([ws.cell(row, column).value for column in CHECK_COLUMNS])
     if delta != 0:
         if delta > 0:
             first_moved = capture
@@ -331,6 +426,7 @@ def resize_features(ws: Worksheet, features: list) -> None:
             first_moved = first_deleted - delta
         shift_row_dimensions(ws, first_moved, delta)
         shift_merges(ws, first_moved, delta)
+        shift_images(ws, first_moved, delta)
         if delta > 0:
             source = start + current - 1
             for row in range(capture, capture + delta):
@@ -341,7 +437,12 @@ def resize_features(ws: Worksheet, features: list) -> None:
         ws.cell(row, 1).value = f"10-{offset + 1}"
         for key, column in (("b", 2), ("c", 3), ("d", 4), ("e", 5), ("f", 6)):
             ws.cell(row, column).value = feature.get(key)
+        kept = checks.get(row_content(ws, row))
+        for column, value in zip(CHECK_COLUMNS, kept.pop(0) if kept else (None, None)):
+            ws.cell(row, column).value = value
     retarget_feature_validations(ws, start, start + len(features) - 1)
+    retarget_feature_formatting(ws, start, start + len(features) - 1)
+    resize_print_area(ws, capture + 1, delta)
 
 
 def feature_bounds(ws: Worksheet) -> tuple[int, int]:
@@ -390,14 +491,15 @@ def shift_merges(ws: Worksheet, first_moved: int, delta: int) -> None:
     ws.merged_cells = MultiCellRange(updated)
 
 
-def snapshot_validations(ws: Worksheet) -> list:
-    return [clone_validation(item) for item in ws.data_validations.dataValidation]
-
-
-def replace_validations(ws: Worksheet, validations: list) -> None:
-    ws.data_validations.dataValidation = []
-    for item in validations:
-        ws.data_validations.append(clone_validation(item))
+def shift_images(ws: Worksheet, first_moved: int, delta: int) -> None:
+    for image in ws._images:
+        start = getattr(image.anchor, "_from", None)
+        if start is None or start.row + 1 < first_moved:
+            continue
+        start.row += delta
+        end = getattr(image.anchor, "to", None)
+        if end is not None:
+            end.row += delta
 
 
 def clone_validation(source: DataValidation) -> DataValidation:
@@ -423,15 +525,17 @@ def clone_validation(source: DataValidation) -> DataValidation:
 def copy_row_style(ws: Worksheet, source: int, target: int) -> None:
     ws.row_dimensions[target].height = ws.row_dimensions[source].height
     for column in range(1, 9):
-        src = ws.cell(source, column)
-        dst = ws.cell(target, column)
-        if src.has_style:
-            dst.font = copy(src.font)
-            dst.border = copy(src.border)
-            dst.fill = copy(src.fill)
-            dst.alignment = copy(src.alignment)
-            dst.number_format = src.number_format
-            dst.protection = copy(src.protection)
+        copy_style(ws.cell(source, column), ws.cell(target, column))
+
+
+def copy_style(source, target) -> None:
+    if source.has_style:
+        target.font = copy(source.font)
+        target.border = copy(source.border)
+        target.fill = copy(source.fill)
+        target.alignment = copy(source.alignment)
+        target.number_format = source.number_format
+        target.protection = copy(source.protection)
 
 
 def retarget_feature_validations(ws: Worksheet, start: int, end: int) -> None:
@@ -451,6 +555,28 @@ def retarget_feature_validations(ws: Worksheet, start: int, end: int) -> None:
             updated.append(cell_range)
         if changed:
             validation.sqref = " ".join(str(cell_range) for cell_range in updated)
+
+
+def retarget_feature_formatting(ws: Worksheet, start: int, end: int) -> None:
+    updated = ConditionalFormattingList()
+    for formatting in ws.conditional_formatting:
+        ranges = [
+            CellRange(min_col=item.min_col, min_row=start, max_col=item.max_col, max_row=end)
+            if item.min_row == start
+            else item
+            for item in formatting.sqref.ranges
+        ]
+        for rule in formatting.rules:
+            updated.add(" ".join(str(item) for item in ranges), rule)
+    ws.conditional_formatting = updated
+
+
+def resize_print_area(ws: Worksheet, last_row: int, delta: int) -> None:
+    if len(ws._print_area.ranges) != 1:
+        return
+    area = CellRange(str(next(iter(ws._print_area.ranges))))
+    area.max_row = max(area.max_row + delta, last_row)
+    ws.print_area = area.coord
 
 
 def is_feature_validation(cell_range: CellRange, start: int, capture: int) -> bool:
