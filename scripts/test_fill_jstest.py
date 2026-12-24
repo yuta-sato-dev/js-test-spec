@@ -14,6 +14,8 @@ from openpyxl import load_workbook
 from openpyxl.drawing.image import Image
 from PIL import Image as Picture
 
+import fill_jstest
+
 SCRIPT = Path(__file__).resolve().parent / "fill_jstest.py"
 TEMPLATE = SCRIPT.parent.parent / "機能名.jstest.xlsx"
 
@@ -85,7 +87,10 @@ class FillJstestTest(unittest.TestCase):
     def test_duplicate_sheet_names_are_rejected(self):
         self.assert_rejected(sheet("pc_1"), sheet("pc_1"))
         long_name = "あ" * 31
-        self.assert_rejected(sheet(long_name + "1"), sheet(long_name + "2"))
+        path = self.fill(sheet(long_name))
+        self.assert_rejected(sheet(long_name + "別"), path=path)
+        path.unlink()
+        self.assert_rejected(sheet("開閉/切替_1"))
         path = self.fill(sheet("pc_1"))
         self.assert_rejected(sheet("pc_1"), sheet("pc_1"), path=path)
         self.assert_rejected(sheet("PC_1", new=True), path=path)
@@ -214,7 +219,12 @@ class FillJstestTest(unittest.TestCase):
         self.assert_rejected(sheet("pc_1", summary=""))
         self.assert_rejected(sheet("pc_1", items=[]))
         self.assert_rejected(sheet("pc_1", items=[{"no": "1-1", "e": "x", "g": "OK"}]))
-        self.assert_rejected(sheet("pc_1", features=[]))
+        without_features = sheet("pc_1")
+        del without_features["features"]
+        self.assert_rejected(without_features)
+        self.assert_rejected(sheet("pc_1", items=[{"no": "1-1", "e": "x"}, {"no": "5-1"}]))
+        self.assert_rejected(sheet("pc_1", items=[{"no": "1-1", "e": "x"}, {"no": "1-1", "e": ""}]))
+        self.assert_rejected(sheet("pc_1", items=[{"no": "1-1", "e": "x"}, {"no": "1-1", "remove": True}]))
         self.assert_rejected(sheet("pc_1", features=[{"b": "開く", "c": "その他", "d": "・押す"}]))
         self.assert_rejected()
         path = self.fill(sheet("pc_1"))
@@ -226,6 +236,81 @@ class FillJstestTest(unittest.TestCase):
         self.assertEqual(path.parent, self.directory.resolve())
         self.assertEqual(path.name, "開閉・切替・ ・メニュー・.jstest.xlsx")
         self.assertEqual(load_workbook(path)["pc_1"]["B6"].value, '開閉/切替: "メニュー"')
+
+    def test_features_may_be_empty(self):
+        path = self.fill(sheet("pc_1", features=[]))
+        ws = load_workbook(path)["pc_1"]
+        row = row_of(ws, "10-1")
+        self.assertEqual([ws.cell(row, column).value for column in range(2, 9)], [None] * 7)
+        self.assertEqual(row_of(ws, "キャプチャ（画像・説明）"), row + 1)
+
+    def test_failed_save_keeps_the_original(self):
+        class BrokenBook:
+            def save(self, path):
+                Path(path).write_bytes(b"partial")
+                raise OSError("disk full")
+
+        path = self.directory / "book.jstest.xlsx"
+        path.write_bytes(b"original")
+        with self.assertRaises(SystemExit):
+            fill_jstest.save(BrokenBook(), path)
+        self.assertEqual(path.read_bytes(), b"original")
+        self.assertEqual(list(self.directory.iterdir()), [path])
+
+    def test_remarks_survive_unless_given(self):
+        first, second = features("開く", "閉じる")
+        path = self.fill(sheet("pc_1", features=[{**first, "f": "備考1"}, {**second, "f": "備考2"}]))
+        moved = [second, {**first, "e": "直した結果こと。"}, *features("追加")]
+        self.fill({"sheet_name": "pc_1", "features": moved}, path=path)
+        ws = load_workbook(path)["pc_1"]
+        start = row_of(ws, "10-1")
+        self.assertEqual([ws.cell(start + offset, 6).value for offset in range(3)], ["備考2", "備考1", None])
+        self.fill({"sheet_name": "pc_1", "features": [{**second, "f": ""}]}, path=path)
+        self.assertFalse(load_workbook(path)["pc_1"].cell(start, 6).value)
+
+    def test_url_link_follows_the_text(self):
+        path = self.fill(sheet("pc_1"))
+        wb = load_workbook(path)
+        wb["pc_1"]["A2"].hyperlink = "https://old.example.com/"
+        wb.save(path)
+        self.fill({"sheet_name": "pc_1", "url": "https://new.example.com/"}, path=path)
+        cell = load_workbook(path)["pc_1"]["A2"]
+        self.assertEqual((cell.value, cell.hyperlink.target), ("https://new.example.com/",) * 2)
+
+    def test_only_written_optional_rows_are_visible(self):
+        def hidden(path):
+            ws = load_workbook(path)["pc_1"]
+            return {number: bool(ws.row_dimensions[row_of(ws, number)].hidden) for number in ("4-1", "5-1", "9-1", "9-2")}
+
+        base = {"no": "1-1", "e": "閉じていること。"}
+        path = self.fill(sheet("pc_1", items=[base]))
+        self.assertEqual(hidden(path), {"4-1": True, "5-1": True, "9-1": True, "9-2": True})
+        path = self.fill(sheet("pc_1", items=[base, {"no": "5-1", "e": "戻ること。"}, {"no": "9-1", "e": "開くこと。"}]))
+        written = {"4-1": True, "5-1": False, "9-1": False, "9-2": True}
+        self.assertEqual(hidden(path), written)
+        self.fill({"sheet_name": "pc_1", "items": [{"no": "1-1", "e": "直した。"}]}, path=path)
+        self.assertEqual(hidden(path), written)
+        self.fill({"sheet_name": "pc_1", "items": [{"no": "5-1", "remove": True}]}, path=path)
+        self.assertEqual(hidden(path), {**written, "5-1": True})
+
+    def test_removed_item_returns_to_the_template_text(self):
+        custom = {"no": "2-1", "d": "・独自の手順", "e": "不要な確認。", "f": "備考"}
+        path = self.fill(sheet("pc_1", items=[{"no": "1-1", "e": "閉じていること。"}, custom]))
+        self.fill({"sheet_name": "pc_1", "items": [{"no": "2-1", "remove": True}]}, path=path)
+        ws, template = load_workbook(path)["pc_1"], load_workbook(TEMPLATE).worksheets[0]
+        row = row_of(ws, "2-1")
+        self.assertEqual(
+            [ws.cell(row, column).value for column in range(1, 9)],
+            [template.cell(row, column).value for column in range(1, 9)],
+        )
+
+    def test_validations_shrink_with_the_feature_rows(self):
+        path = self.fill(sheet("pc_1", features=features(*map(str, range(12)))))
+        self.fill(sheet("pc_1", features=features("開く")), path=path)
+        ws = load_workbook(path)["pc_1"]
+        start = row_of(ws, "10-1")
+        last = max(item.max_row for rule in ws.data_validations.dataValidation for item in rule.sqref.ranges)
+        self.assertEqual(last, start)
 
 
 if __name__ == "__main__":

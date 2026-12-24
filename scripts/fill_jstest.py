@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import re
 import sys
 import unicodedata
@@ -40,7 +41,8 @@ SPEC_KEYS = {"template", "output", "sheets"}
 REQUIRED_KEYS = ("sheet_name", "url", "name", "summary", "dependency", "dependency_change", "network", "smartphone")
 SHEET_KEYS = {*REQUIRED_KEYS, "new", "notice", "items", "features"}
 FEATURE_KEYS = {"b", "c", "d", "e", "f"}
-ITEM_KEYS = {*FEATURE_KEYS, "no", "section"}
+ITEM_KEYS = {*FEATURE_KEYS, "no", "section", "remove"}
+TEXT_COLUMNS = (("b", 2), ("c", 3), ("d", 4), ("e", 5), ("f", 6))
 CHECK_COLUMNS = (7, 8)
 SHAPE_TAGS = {"sp", "cxnSp", "grpSp"}
 
@@ -65,15 +67,30 @@ def main() -> None:
         ws = target_sheet(wb, sheet_spec, index, editing)
         if ws in filled:
             raise SystemExit(f"duplicate sheet_name: {ws.title}")
-        fill_sheet(ws, sheet_spec)
+        fill_sheet(ws, sheet_spec, fresh=not editing or bool(sheet_spec.get("new")))
         filled.append(ws)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(output)
+    save(wb, output)
+    sys.stdout.reconfigure(errors="backslashreplace")
+    for ws, sheet_spec in zip(filled, spec["sheets"]):
+        print(f"{ws.title}\tfeatures={len(sheet_spec['features']) if 'features' in sheet_spec else '-'}")
     print(output)
 
 
+def save(wb: Workbook, output: Path) -> None:
+    """Replace the file only after a complete save, so a failure cannot destroy a filled book."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_name(f".{output.name}.{os.getpid()}.tmp")
+    try:
+        wb.save(temporary)
+        os.replace(temporary, output)
+    except OSError as error:
+        raise SystemExit(f"could not save {output} (is it open in Excel?): {error}")
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def target_sheet(wb: Workbook, spec: dict, index: int, editing: bool) -> Worksheet:
-    name = (spec.get("sheet_name") or "")[:31]
+    name = spec.get("sheet_name") or ""
     if index == 0 and not editing:
         return wb.worksheets[0]
     if editing and not spec.get("new"):
@@ -124,16 +141,23 @@ def validate_spec(spec: dict, editing: bool) -> None:
         raise SystemExit("sheets must contain at least one sheet")
     for index, sheet in enumerate(spec["sheets"]):
         reject_unknown_keys(sheet, SHEET_KEYS, f"sheet {index}")
-        if not editing or sheet.get("new"):
+        name = sheet.get("sheet_name") or ""
+        if len(name.encode("utf-16-le")) // 2 > 31 or re.search(r"[\\/*?:\[\]]", name):
+            raise SystemExit(f"sheet {index} sheet_name must be 31 characters or less without \\ / * ? : [ ]: {name}")
+        fresh = not editing or sheet.get("new")
+        if fresh:
             require_values(sheet, REQUIRED_KEYS, f"sheet {index}")
-            require_values(sheet, ("features",), f"sheet {index}")
+            if not isinstance(sheet.get("features"), list):
+                raise SystemExit(f"sheet {index} needs features; use [] when there is nothing to add to 1-1")
             if not any(item.get("no") == "1-1" and item.get("e") for item in sheet.get("items", [])):
                 raise SystemExit(f"sheet {index} needs item 1-1 with e")
         require_choice(sheet, "network", NETWORKS, index)
         require_choice(sheet, "smartphone", SMARTPHONES, index)
         for item in sheet.get("items", []):
             reject_unknown_keys(item, ITEM_KEYS, f"sheet {index} item")
-            require_values(item, ("no",), f"sheet {index} item")
+            require_values(item, ("no", "e") if fresh else ("no",), f"sheet {index} item")
+            if item.get("remove") and (fresh or item["no"] == "1-1"):
+                raise SystemExit(f"sheet {index} item {item['no']} cannot be removed")
             if item.get("c"):
                 raise SystemExit(f"sheet {index} item {item.get('no')} c must stay empty")
         if "features" not in sheet:
@@ -210,12 +234,15 @@ def default_output(spec: dict) -> Path:
     return project_root() / f"{name}.jstest.xlsx"
 
 
-def fill_sheet(ws: Worksheet, spec: dict) -> None:
+def fill_sheet(ws: Worksheet, spec: dict, fresh: bool) -> None:
     if spec.get("sheet_name"):
-        ws.title = spec["sheet_name"][:31]
+        ws.title = spec["sheet_name"]
     rows = index_rows(ws)
     written: set[int] = set()
     write(ws, rows["url"], 1, spec.get("url"), written)
+    link = ws.cell(rows["url"], 1).hyperlink
+    if spec.get("url") and link:
+        link.target, link.location = spec["url"], None
     clear_placeholder_url(ws, rows["url"] + 1)
     write(ws, rows["basic"] - 1, 1, spec.get("notice"), written)
     write(ws, rows["name"], 2, spec.get("name"), written)
@@ -224,14 +251,24 @@ def fill_sheet(ws: Worksheet, spec: dict) -> None:
     write(ws, rows["dependency_change"], 2, spec.get("dependency_change"), written)
     write(ws, rows["network"], 2, spec.get("network"), written)
     write(ws, rows["smartphone"], 2, spec.get("smartphone"), written)
+    shown: set[int] = set()
+    removed: set[int] = set()
     for item in spec.get("items", []):
         row = find_item_row(ws, rows["basic"], rows["feature_title"], item)
         if row is None:
             raise SystemExit(f"item not found: {item}")
+        if row in shown | removed:
+            raise SystemExit(f"item given twice: {item['no']}")
         before = row_content(ws, row)
-        for key, column in (("b", 2), ("c", 3), ("d", 4), ("e", 5), ("f", 6)):
-            if key in item:
-                write(ws, row, column, item[key], written)
+        if item.get("remove"):
+            restore_template_row(ws, row, item)
+            removed.add(row)
+            written.add(row)
+        else:
+            for key, column in TEXT_COLUMNS:
+                if key in item:
+                    write(ws, row, column, item[key], written)
+            shown.add(row)
         if row_content(ws, row) != before:
             for column in CHECK_COLUMNS:
                 ws.cell(row, column).value = None
@@ -240,10 +277,17 @@ def fill_sheet(ws: Worksheet, spec: dict) -> None:
         start, capture = feature_bounds(ws)
         written.update(range(start, capture))
     if "items" in spec:
-        fold_unrelated_groups(ws, spec["items"])
+        update_folding(ws, shown, removed, fresh)
     for row in written:
         fit_row_height(ws, row)
-    print(f"{ws.title}\tfeatures={len(spec['features']) if 'features' in spec else '-'}")
+
+
+def restore_template_row(ws: Worksheet, row: int, item: dict) -> None:
+    template = load_workbook(BUNDLED_TEMPLATE).worksheets[0]
+    rows = index_rows(template)
+    source = find_item_row(template, rows["basic"], rows["feature_title"], item)
+    for _, column in TEXT_COLUMNS:
+        ws.cell(row, column).value = template.cell(source, column).value
 
 
 def index_rows(ws: Worksheet) -> dict:
@@ -299,54 +343,26 @@ def find_item_row(ws: Worksheet, basic_row: int, feature_title: int, item: dict)
     return None
 
 
-def fold_unrelated_groups(ws: Worksheet, items: list) -> None:
-    expand = sections_to_expand(items)
-    for header, details in outline_groups(ws):
-        collapsed = header not in expand
+def update_folding(ws: Worksheet, shown: set[int], removed: set[int], fresh: bool) -> None:
+    """A new sheet shows only the written optional rows; an edit leaves the other rows as they are."""
+    for details in outline_groups(ws):
         for row in details:
-            ws.row_dimensions[row].hidden = collapsed
+            if row in shown:
+                ws.row_dimensions[row].hidden = False
+            elif fresh or row in removed:
+                ws.row_dimensions[row].hidden = True
+        collapsed = all(ws.row_dimensions[row].hidden for row in details)
         ws.row_dimensions[details[-1] + 1].collapsed = collapsed
 
 
-def sections_to_expand(items: list) -> set[str]:
-    by_number = {
-        "4-1": "画面遷移",
-        "4-2": "画面遷移",
-        "4-3": "画面遷移",
-        "4-4": "画面遷移",
-        "5-1": "更新",
-        "6-1": "キャッシュ",
-        "6-2": "キャッシュ",
-        "7-1": "プログラム終了時のチェック",
-        "8-1": "障害時チェック",
-    }
-    names = set()
-    for item in items:
-        number = item.get("no")
-        if number in ("9-1", "9-2"):
-            names.add(item.get("section") or "アクセシビリティ")
-        elif number in by_number:
-            names.add(by_number[number])
-    return names
-
-
-def outline_groups(ws: Worksheet) -> list[tuple[str, list[int]]]:
-    groups = []
-    header = None
-    details: list[int] = []
+def outline_groups(ws: Worksheet) -> list[list[int]]:
+    groups: list[list[int]] = [[]]
     for row in range(1, ws.max_row + 1):
-        level = ws.row_dimensions[row].outlineLevel or 0
-        if level:
-            details.append(row)
-            continue
-        if details and header:
-            groups.append((header, details))
-        label = ws.cell(row, 2).value
-        header = label if isinstance(label, str) else None
-        details = []
-    if details and header:
-        groups.append((header, details))
-    return groups
+        if ws.row_dimensions[row].outlineLevel:
+            groups[-1].append(row)
+        elif groups[-1]:
+            groups.append([])
+    return [group for group in groups if group]
 
 
 def write(ws: Worksheet, row: int, column: int, value, written: set[int] | None = None) -> None:
@@ -408,14 +424,11 @@ def excel_pixels(width: float) -> float:
 
 
 def resize_features(ws: Worksheet, features: list) -> None:
-    if not features:
-        raise SystemExit("features must contain at least one item")
+    features = features or [{}]  # the layout needs one row; it stays blank
     start, capture = feature_bounds(ws)
     current = capture - start
     delta = len(features) - current
-    checks: dict[tuple, list] = {}
-    for row in range(start, capture):
-        checks.setdefault(row_content(ws, row), []).append([ws.cell(row, column).value for column in CHECK_COLUMNS])
+    previous = [[ws.cell(row, column).value for column in range(1, 9)] for row in range(start, capture)]
     if delta != 0:
         if delta > 0:
             first_moved = capture
@@ -435,14 +448,35 @@ def resize_features(ws: Worksheet, features: list) -> None:
     for offset, feature in enumerate(features):
         row = start + offset
         ws.cell(row, 1).value = f"10-{offset + 1}"
-        for key, column in (("b", 2), ("c", 3), ("d", 4), ("e", 5), ("f", 6)):
+        for key, column in TEXT_COLUMNS:
             ws.cell(row, column).value = feature.get(key)
-        kept = checks.get(row_content(ws, row))
-        for column, value in zip(CHECK_COLUMNS, kept.pop(0) if kept else (None, None)):
-            ws.cell(row, column).value = value
+        for column in CHECK_COLUMNS:
+            ws.cell(row, column).value = None
+    keep_remarks_and_checks(ws, start, features, previous)
     retarget_feature_validations(ws, start, start + len(features) - 1)
     retarget_feature_formatting(ws, start, start + len(features) - 1)
     resize_print_area(ws, capture + 1, delta)
+
+
+def keep_remarks_and_checks(ws: Worksheet, start: int, features: list, previous: list) -> None:
+    """Unchanged rows keep both; a reworded row with the same name keeps only its remark."""
+    reworded = []
+    for row, feature in enumerate(features, start):
+        same = next((old for old in previous if tuple(value or "" for value in old[1:5]) == row_content(ws, row)), None)
+        if same is None:
+            reworded.append((row, feature))
+            continue
+        previous.remove(same)
+        for column in CHECK_COLUMNS:
+            ws.cell(row, column).value = same[column - 1]
+        if "f" not in feature:
+            ws.cell(row, 6).value = same[5]
+    for row, feature in reworded:
+        same = next((old for old in previous if old[1] and old[1] == feature.get("b")), None)
+        if same is not None:
+            previous.remove(same)
+            if "f" not in feature:
+                ws.cell(row, 6).value = same[5]
 
 
 def feature_bounds(ws: Worksheet) -> tuple[int, int]:
@@ -539,12 +573,16 @@ def copy_style(source, target) -> None:
 
 
 def retarget_feature_validations(ws: Worksheet, start: int, end: int) -> None:
-    _, capture = feature_bounds(ws)
     for validation in ws.data_validations.dataValidation:
         changed = False
         updated: list[CellRange] = []
         for cell_range in validation.sqref.ranges:
-            if is_feature_validation(cell_range, start, capture):
+            if (
+                cell_range.min_col == cell_range.max_col
+                and cell_range.min_col in FEATURE_VALIDATION_COLUMNS
+                and cell_range.min_row >= start - 1
+                and cell_range.max_row >= start
+            ):
                 cell_range = CellRange(
                     min_col=cell_range.min_col,
                     min_row=start,
@@ -577,16 +615,6 @@ def resize_print_area(ws: Worksheet, last_row: int, delta: int) -> None:
     area = CellRange(str(next(iter(ws._print_area.ranges))))
     area.max_row = max(area.max_row + delta, last_row)
     ws.print_area = area.coord
-
-
-def is_feature_validation(cell_range: CellRange, start: int, capture: int) -> bool:
-    return (
-        cell_range.min_col == cell_range.max_col
-        and cell_range.min_col in FEATURE_VALIDATION_COLUMNS
-        and cell_range.min_row >= start - 1
-        and cell_range.max_row >= start
-        and cell_range.max_row < capture + 8
-    )
 
 
 if __name__ == "__main__":
